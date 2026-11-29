@@ -22,8 +22,8 @@ Terraform ──► kind cluster (local Kubernetes in Docker)
                     │       │
                     │       ▼
                     └── dashboard-app namespace  (Pod Security: restricted)
-                            ├── ServiceAccount (read-only RBAC:
-                            │     get/list on pods and nodes)
+                            ├── ServiceAccount (read-only RBAC: list nodes
+                            │     cluster-wide, list pods in 2 namespaces)
                             ├── Deployment (non-root, read-only root filesystem,
                             │     all capabilities dropped, requests/limits set)
                             ├── Service (exposes the app internally)
@@ -34,15 +34,28 @@ Terraform ──► kind cluster (local Kubernetes in Docker)
 **Architecture:**
 - **Terraform** provisions the cluster itself — infrastructure as code, not a
   manually-run `kind create cluster` command, highly customizable.
-- **RBAC is read-only and scoped to the API calls the app makes.** A `ClusterRole`
-  is required here specifically because `Node` objects are cluster-scoped (not
-  namespaced), and the app lists pods across all namespaces, not just its own.
+- **RBAC is read-only and scoped to exactly the API calls the app makes**
+  (`list` only, no `get`):
+  - **Nodes** are cluster-scoped (not namespaced), so listing them needs a
+    `ClusterRole` + `ClusterRoleBinding`.
+  - **Pods** are only listed in the namespaces the dashboard shows
+    (`dashboard-app` and `argocd`). One reusable `ClusterRole` defines
+    "list pods", and a `RoleBinding` grants it in each of those namespaces only.
+  - Verified with `kubectl auth can-i` as the app's ServiceAccount:
+
+| Check | Result |
+|---|---|
+| list nodes | yes |
+| list pods in `argocd` | yes |
+| list pods in `kube-system` | **no** |
+| get pods (unused verb) | **no** |
+
 - **ArgoCD manages the application via GitOps**: git is the source of truth for
   what should be running. `syncPolicy.automated.selfHeal: true` means manual
   changes made directly to the cluster are automatically reverted —
   this was tested live by manually scaling the deployment to 3 replicas and
   watching ArgoCD revert it back to the 1 replica defined in git.
-- **Images are pinned to specific version tags** (`v2`, not `latest`) so that
+- **Images are pinned to specific version tags** (`v3`, not `latest`) so that
   deploying a new image version is a real, trackable git change that ArgoCD
   picks up and rolls out automatically, rather than an ambiguous tag that could
   silently point at different content over time.
@@ -114,10 +127,10 @@ runAsNonRoot != true (...), seccompProfile (...)
 terraform/cluster/     # Terraform config provisioning the local kind cluster
 app/                    # Flask application, Dockerfile, requirements.in / .txt
 k8s/                    # Kubernetes manifests: namespace (Pod Security labels),
-                        #   ServiceAccount, ClusterRole/ClusterRoleBinding,
+                        #   ServiceAccount, RBAC (rbac.yaml),
                         #   Deployment, Service, NetworkPolicies
 argocd/                 # ArgoCD Application manifest
-scripts/                # Supporting Python health-check script
+scripts/                # Health-check script, fix-after-boot.sh recovery script
 .github/workflows/      # CI: commit lint, image build + Trivy scan
 .trivyignore            # Documented, expiring scanner exceptions
 ```
@@ -139,8 +152,8 @@ terraform apply
 
 # 2. Build and load the app image into the cluster
 cd ../../app
-docker build -t dashboard-app:v2 .
-kind load docker-image dashboard-app:v2 --name portfolio-cluster
+docker build -t dashboard-app:v3 .
+kind load docker-image dashboard-app:v3 --name portfolio-cluster
 
 # 3. Install ArgoCD
 kubectl create namespace argocd
@@ -161,6 +174,10 @@ kubectl port-forward -n dashboard-app svc/dashboard-app-service 8080:80
 python3 scripts/healthcheck.py
 ```
 
+**After a restart of your machine:** if Argo CD shows `Unknown` or NetworkPolicies
+stop being enforced, the cluster's network was still settling while components
+started. `./scripts/fix-after-boot.sh` restarts the affected components in order.
+
 **Updating dependencies:** edit `app/requirements.in`, then run
 `pip-compile --strip-extras -o app/requirements.txt app/requirements.in`
 (add `--upgrade` to bump everything).
@@ -168,7 +185,6 @@ python3 scripts/healthcheck.py
 ## What I'd add with more time
 
 - Push the image to GHCR and bump the version tag automatically on merge
-- Tighter RBAC: nodes cluster-wide, pods only in specific namespaces via RoleBindings
 - Image signing (cosign) and admission control (Kyverno) so only signed images run
 - Prometheus and Grafana for metrics
 - TLS/ingress instead of port-forwarding for access
