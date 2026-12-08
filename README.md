@@ -16,6 +16,9 @@ GitOps — changes flow through git, not manual `kubectl apply`.
 Pull request ──► GitHub Actions: commit lint, image build, Trivy scan
                                    │ (merge to main)
                                    ▼
+                 GitHub Actions: build, scan again, push to ghcr.io (tag = commit SHA)
+                                   │ (PR bumps the image tag in k8s/)
+                                   ▼
 Terraform ──► kind cluster (local Kubernetes in Docker)
                     │
                     ├── ArgoCD (watches this repo's k8s/ folder)
@@ -55,14 +58,15 @@ Terraform ──► kind cluster (local Kubernetes in Docker)
   changes made directly to the cluster are automatically reverted —
   this was tested live by manually scaling the deployment to 3 replicas and
   watching ArgoCD revert it back to the 1 replica defined in git.
-- **Images are pinned to specific version tags** (`v3`, not `latest`) so that
-  deploying a new image version is a real, trackable git change that ArgoCD
-  picks up and rolls out automatically, rather than an ambiguous tag that could
-  silently point at different content over time.
+- **Images are built by the pipeline and tagged with the commit SHA**
+  (`ghcr.io/joaoe3/dashboard-app:<sha>`, never `latest`), so every running image
+  traces back to an exact commit, and deploying a new version is a real,
+  trackable git change that ArgoCD picks up and rolls out automatically.
 
 ## Security
 
-### CI pipeline (every pull request)
+### CI/CD pipeline
+**On every pull request:**
 - **Commit lint** enforces Conventional Commit PR titles.
 - **Image build** proves the image builds on every change to `app/`.
 - **Trivy image scan** fails the PR on any HIGH or CRITICAL vulnerability that
@@ -74,6 +78,15 @@ Terraform ──► kind cluster (local Kubernetes in Docker)
 - **Exceptions are documented, not silenced**: `.trivyignore` holds a single,
   justified, expiring exception (a setuptools CVE that only matches pip's
   vendored `pkg_resources`, not the vulnerable code path).
+
+**On merge to `main`** (`publish-image.yml`):
+- Builds the image, **scans it again**, and only then pushes it to **GitHub
+  Container Registry**, so a vulnerable image never reaches the registry.
+- Authenticates with the short-lived, per-run `GITHUB_TOKEN`
+  (`permissions: packages: write` only), using `docker login --password-stdin`:
+  no stored credentials and no third-party login action.
+- A PR then bumps the image tag in `k8s/deployment.yaml`; ArgoCD syncs it and
+  Kubernetes performs a rolling update, pulling the image from GHCR.
 
 ### Dependencies
 - `app/requirements.in` lists only the direct dependencies (`flask`,
@@ -131,7 +144,7 @@ k8s/                    # Kubernetes manifests: namespace (Pod Security labels),
                         #   Deployment, Service, NetworkPolicies
 argocd/                 # ArgoCD Application manifest
 scripts/                # Health-check script, fix-after-boot.sh recovery script
-.github/workflows/      # CI: commit lint, image build + Trivy scan
+.github/workflows/      # CI: commit lint, PR build + Trivy scan, publish to GHCR
 .trivyignore            # Documented, expiring scanner exceptions
 ```
 
@@ -150,17 +163,15 @@ cd terraform/cluster
 terraform init
 terraform apply
 
-# 2. Build and load the app image into the cluster
-cd ../../app
-docker build -t dashboard-app:v3 .
-kind load docker-image dashboard-app:v3 --name portfolio-cluster
+# 2. The app image is built and published by CI to ghcr.io (public),
+#    so the cluster pulls it directly; nothing to build locally.
 
 # 3. Install ArgoCD
+cd ../..
 kubectl create namespace argocd
 kubectl create -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
 
 # 4. Point ArgoCD at this repo
-cd ..
 kubectl apply -f argocd/application.yaml
 
 # ArgoCD will now provision the namespace, RBAC, Deployment and Service
@@ -184,7 +195,7 @@ started. `./scripts/fix-after-boot.sh` restarts the affected components in order
 
 ## What I'd add with more time
 
-- Push the image to GHCR and bump the version tag automatically on merge
+- Open the image-tag bump PR automatically after each publish
 - Image signing (cosign) and admission control (Kyverno) so only signed images run
 - Prometheus and Grafana for metrics
 - TLS/ingress instead of port-forwarding for access
@@ -200,6 +211,8 @@ started. `./scripts/fix-after-boot.sh` restarts the affected components in order
   NetworkPolicies verified with real traffic tests
 - Shift-left security: vulnerability scanning as a merge gate, supply-chain
   awareness (SHA-pinned actions), and documented exceptions instead of ignored findings
+- End-to-end delivery: PR checks → scanned image published to a registry →
+  GitOps deployment with a zero-downtime rolling update
 - GitOps in practice via ArgoCD, including verified drift detection and
   self-healing, not just installation
 - Image versioning and reproducibility, and why `latest` tags are a real
