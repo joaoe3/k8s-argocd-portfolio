@@ -22,7 +22,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: dashboard-app
-          image: ghcr.io/joaoe3/dashboard-app:3c63a79d41c0e80b519ffa895092814b9f8bf8a1
+          image: ghcr.io/joaoe3/dashboard-app:a2a215df224e8cdaf7c48c5a5e35890113f4bfe5
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 5000
