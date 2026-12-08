@@ -1,0 +1,43 @@
+name: Publish Image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "app/**"
+      - ".github/workflows/publish-image.yml"
+  workflow_dispatch:          # lets you run it manually from the Actions tab
+
+permissions:
+  contents: read
+  packages: write             # needed to push to ghcr.io, and nothing more
+
+env:
+  IMAGE: ghcr.io/joaoe3/dashboard-app
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t $IMAGE:${{ github.sha }} ./app
+
+      - name: Scan image with Trivy
+        # v0.35.0, pinned by commit SHA (tags were hijacked in the March 2026 compromise)
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1
+        with:
+          version: v0.76.1
+          image-ref: ${{ env.IMAGE }}:${{ github.sha }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          format: table
+          trivyignores: .trivyignore
+
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Push image
+        run: docker push $IMAGE:${{ github.sha }}
